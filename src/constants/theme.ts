@@ -1,0 +1,18 @@
+export const theme = {
+  bg: '#07080a',
+  chart: '#07080a',
+  panel: '#121417',
+  panelRaised: '#1a1e25',
+  border: 'rgba(34, 197, 94, 0.28)',
+  grid: '#1a1f2b',
+  text: '#f4f6f8',
+  muted: '#8b93a7',
+  faint: '#5c6578',
+  green: '#22c55e',
+  greenInk: '#04140a',
+  candleUp: '#089981',
+  candleDown: '#f23645',
+  danger: '#f23645',
+  input: '#1c212b',
+  overlay: 'rgba(0, 0, 0, 0.45)',
+} as const;
