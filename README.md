@@ -160,7 +160,7 @@ npx eas-cli submit -p ios --profile production      # upload to TestFlight, then
 ## Tests
 
 ```bash
-npm test            # 23 tests: replay and update interval, intrabar rebuild (live), paper trading, signals,
+npm test            # 24 tests: replay and update interval, intrabar rebuild (live), paper trading, signals,
                     # reconnect merge, Binance mirror (live), alert server API, webhook safety,
                     # alert engine, signal watcher incl. outage recovery, Upstash copy
 npm run typecheck   # app and server

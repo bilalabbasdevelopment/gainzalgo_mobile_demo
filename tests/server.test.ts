@@ -255,6 +255,49 @@ test('a signal printed while the stream was down still fires after the reconnect
   watcher.stop();
 });
 
+test('changing alerts while the stream is still connecting does not crash the server', (t) => {
+  // Node's WebSocket fires `error` from close() while still connecting; the old handler closed again, forever.
+  const sockets: FakeSocket[] = [];
+  class FakeSocket {
+    readyState = 0;
+    onopen: (() => void) | null = null;
+    onmessage: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(readonly url: string) {
+      sockets.push(this);
+    }
+    close() {
+      if (this.readyState === 3) return;
+      // Like undici: still "connecting" while the error fires.
+      if (this.readyState === 0) this.onerror?.();
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  const OriginalSocket = globalThis.WebSocket;
+  const originalFetch = globalThis.fetch;
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+  globalThis.fetch = (async () => new Response('[]')) as typeof fetch;
+  t.after(() => {
+    globalThis.WebSocket = OriginalSocket;
+    globalThis.fetch = originalFetch;
+  });
+
+  const watcher = new SignalWatcher(() => {});
+  watcher.setKeys([{ symbol: 'BTCUSDT', timeframe: '1m' }]);
+  watcher.setKeys([
+    { symbol: 'BTCUSDT', timeframe: '1m' },
+    { symbol: 'BTCUSDT', timeframe: '3m' },
+  ]);
+  assert.equal(sockets.length, 2, 'the new key set opens one new stream');
+  assert.match(sockets[1].url, /btcusdt@kline_1m\/btcusdt@kline_3m$/);
+
+  // A connection that fails on its own closes once and schedules a retry.
+  sockets[1].onerror?.();
+  watcher.stop();
+});
+
 test('Phone needs no setup, so an alert can go only to the phone', async () => {
   await withServer(new Store(null), async (api) => {
     await api.register();

@@ -70,8 +70,12 @@ export class SignalWatcher {
   stop() {
     this.stopped = true;
     if (this.retryTimer) clearTimeout(this.retryTimer);
-    this.socket?.close();
+    const socket = this.socket;
     this.socket = null;
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
+    }
   }
 
   private async seed(name: string, key: WatchKey, recover = false) {
@@ -118,7 +122,11 @@ export class SignalWatcher {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     const previous = this.socket;
     this.socket = null;
-    previous?.close();
+    if (previous) {
+      // Detach first: closing a socket that is still connecting fires its error handler.
+      previous.onopen = previous.onmessage = previous.onerror = previous.onclose = null;
+      previous.close();
+    }
     if (!this.streams || this.stopped) return;
 
     const socket = new WebSocket(`${STREAM_BASE}/stream?streams=${this.streams}`);
@@ -136,7 +144,13 @@ export class SignalWatcher {
       this.retry = 0;
     };
     socket.onmessage = (event) => this.handle(String(event.data));
-    socket.onerror = () => socket.close();
+    // close() on a socket that is still connecting fires another error, so close only once.
+    let closing = false;
+    socket.onerror = () => {
+      if (closing) return;
+      closing = true;
+      socket.close();
+    };
     socket.onclose = () => {
       if (this.socket !== socket || this.stopped) return;
       if (!opened) this.retry += 1;
