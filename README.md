@@ -112,7 +112,20 @@ the server keeps them in `DATA_FILE`. Binance market data needs no key.
 
 Installed builds need the server at a public **HTTPS** URL. Release builds don't allow plain `http://`.
 
-- **Render (free):** `render.yaml` deploys [backend/Dockerfile](backend/Dockerfile) on the free plan.
+The demo server runs at **https://gainzalgo.alwaysdata.net** ([health](https://gainzalgo.alwaysdata.net/api/health)),
+and the APK is built against it.
+
+- **alwaysdata (free, no card; what the demo uses):** a Node.js site running the server straight from a clone.
+  1. Create a free Redis database at [console.upstash.com](https://console.upstash.com) and copy its REST URL and
+     token, so the data survives restarts.
+  2. Over SSH: `git clone` this repo, then `cd gainzalgo_mobile_demo/backend && npm ci`.
+  3. In **Web → Sites**, set the site to **Node.js** with the command
+     `/home/<account>/gainzalgo_mobile_demo/backend/node_modules/.bin/tsx src/index.ts`, the working directory
+     `gainzalgo_mobile_demo/backend`, and `PUBLIC_BASE_URL`, the `SMTP_*` and `UPSTASH_REDIS_REST_*` values as
+     environment variables. alwaysdata supplies `PORT` and listens on `::`, which the server already does.
+  4. In **Advanced → Scheduled tasks**, have it open `https://<account>.alwaysdata.net/api/health` every 5 minutes.
+  5. To update: `git pull` over SSH, then restart the site.
+- **Render (free plan, may ask for a card):** `render.yaml` deploys [backend/Dockerfile](backend/Dockerfile) on the free plan.
   1. Create a free Redis database at [console.upstash.com](https://console.upstash.com) and copy its REST URL and
      token. The free plan wipes the disk on every restart, so the server keeps its data there.
   2. In Render, create a **Blueprint** from the repo. Set `PUBLIC_BASE_URL` to the service URL, and fill in the
@@ -120,7 +133,7 @@ Installed builds need the server at a public **HTTPS** URL. Release builds don't
   3. The free plan sleeps after 15 minutes without requests, which would stop alerts. Create a free monitor at
      [cron-job.org](https://cron-job.org) or [UptimeRobot](https://uptimerobot.com) that opens
      `https://<service>.onrender.com/api/health` every 10 minutes.
-- **Anywhere with Docker:** `docker build -f backend/Dockerfile -t gainzalgo-alerts .`, then
+- **Anywhere with Docker:** `docker build -t gainzalgo-alerts .` (the root [Dockerfile](Dockerfile)), then
   `docker run -p 8787:8787 --env-file backend/.env -v gz-data:/app/backend/data gainzalgo-alerts`.
 
 Without `UPSTASH_REDIS_REST_*` the data is kept in `backend/data/store.json`: mount a disk there on hosts whose disk
