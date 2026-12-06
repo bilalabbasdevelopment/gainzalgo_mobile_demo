@@ -45,3 +45,8 @@ backend/node_modules/
 
 # alert server data (device tokens, webhook URLs)
 backend/data/
+
+# Firebase service account key (secret; uploaded to EAS, never committed)
+*firebase-adminsdk*.json
+firebase-service-account.json
+google-services.json
