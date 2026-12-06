@@ -7,10 +7,18 @@ A React Native (Expo) app for **Android and iOS** with three features, built to 
 2. **Replay.** Pick a bar, hide the candles after it, then play, pause, change speed or advance one candle at a
    time. Includes paper trading: Buy or Sell, size, optional TP/SL, Close, and a result card with entry, exit and PnL.
 3. **Alerts.** The site's flow: choose a **Timeframe**, **Signals** (Buy and Sell, Buy, or Sell) and **Send to**
-   (Email, Discord, Webhook), then **Create alert**. Tabs are **This chart**, **All alerts** (Add instrument, edit
-   rows, Save) and **Destinations**. Alerts are evaluated on a server, so they keep firing when the app is closed.
+   (Phone, Email, Discord, Webhook), then **Create alert**. Tabs are **This chart**, **All alerts** (Add instrument,
+   edit rows, Save) and **Destinations**. Alerts are evaluated on a server, so they keep firing when the app is closed.
 
 There is no login. The app has one screen.
+
+## Builds
+
+- **Android (.apk):** [download](https://expo.dev/artifacts/eas/tGMPVo8IvpwhF_8AjQUM2RP6xjA2FPJNYKxqHx8lZVM.apk).
+  It installs on any Android phone (allow installs from this source when asked) and talks to the demo alert server
+  at https://gainzalgo.alwaysdata.net.
+- **iOS (.ipa):** see [Build the APK and IPA](#build-the-apk-and-ipa). An `.ipa` that installs on an iPhone has to be
+  signed by an Apple Developer team.
 
 ## Data provider
 
@@ -32,7 +40,14 @@ the app reloads candle history and merges it in, so no gaps are left on the char
 proprietary and has no public API, so this demo uses a transparent stand-in: an **EMA 9 / EMA 21 crossover on
 closed candles** ([shared/signals.ts](shared/signals.ts)). The same function draws the BUY/SELL markers on the chart
 and decides when the server fires an alert, so the markers you see are exactly what alerts react to. The UI labels
-them "Demo signals · EMA 9/21 cross". Swapping in a real signal source means replacing that one module.
+them "EMA 9/21 Signals" (chart pill) and "Demo signals · EMA 9/21 cross" (alert popup). Swapping in a real signal
+source means replacing that one module.
+
+**Replay update interval.** The replay bar's **Tick** menu has the site's options: 150ms, 350ms, 650ms, **1 tick**
+and the timeframes below the chart's. As on gainzalgo.com, **1 tick** (the default) advances one whole bar per
+update; it is not a trade-by-trade replay, which free market data can't provide. Choosing a lower timeframe (for
+example 1m on a 1h chart) loads those candles from Binance and builds the bar from them step by step, so TP/SL in
+paper trading is checked inside the bar. **Step forward** always moves one whole bar.
 
 **Where alerts run.** The app saves alerts to a small Node server ([backend/](backend/)). The server keeps one
 Binance WebSocket open for every instrument and timeframe that an enabled alert needs. When a candle closes with a
@@ -100,6 +115,9 @@ in the repository.
 | `backend/.env` | `PUBLIC_BASE_URL` | Public origin of the server, used in email links. |
 | `backend/.env` | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Mail account for confirmation and alert emails. `SMTP_PASS` is **secret**. Email is off until `SMTP_HOST` and `SMTP_FROM` are set. |
 | `backend/.env` | `DATA_FILE` | Optional path of the JSON store. Default `backend/data/store.json`. |
+| `backend/.env` | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional. Keeps the store in Upstash Redis on hosts whose disk is wiped on restart. The token is **secret**. |
+| EAS file variable | `GOOGLE_SERVICES_JSON` | Firebase `google-services.json` for Android push. Not committed; [app.config.js](app.config.js) reads it, or `./google-services.json` locally. |
+| EAS credentials | Firebase service account key | Lets Expo deliver Android push (FCM V1). Uploaded with `eas credentials`; never in the repo. |
 
 For Gmail, turn on 2-Step Verification, create an **App password** at
 [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) and use it as `SMTP_PASS` (not your
@@ -145,6 +163,8 @@ and only the server has the token.
 ```bash
 npx eas-cli login
 npx eas-cli env:create --name EXPO_PUBLIC_API_BASE_URL --value https://<your-server> --environment preview --environment production --visibility plaintext
+npx eas-cli env:create --name GOOGLE_SERVICES_JSON --type file --value ./google-services.json --environment preview --environment production --visibility secret
+npx eas-cli credentials -p android                  # Google Service Account → FCM V1 → upload the Firebase key
 npx eas-cli build -p android --profile preview      # .apk, installs on any Android phone
 npx eas-cli build -p ios --profile production       # .ipa for TestFlight (needs an Apple Developer account)
 npx eas-cli submit -p ios --profile production      # upload to TestFlight, then share a public link
@@ -153,9 +173,9 @@ npx eas-cli submit -p ios --profile production      # upload to TestFlight, then
 - **iOS:** an `.ipa` from the `preview` profile installs only on devices registered to the Apple team (ad hoc).
   For reviewers, use the `production` profile with TestFlight, or register their device IDs first.
   `--profile ios-simulator` makes a simulator build.
-- **Push notifications:** these need the EAS project id (added by the first `eas build`), APNs credentials (EAS
-  creates them during the iOS build), and FCM V1 credentials for Android (`eas credentials`). Without push, alerts
-  still go to Email, Discord and Webhook, and they show in the app while it is open.
+- **Push notifications:** these need the EAS project id (in `app.json`), APNs credentials (EAS creates them during
+  the iOS build), and for Android a Firebase project: `GOOGLE_SERVICES_JSON` plus the FCM V1 key above. Without push,
+  alerts still go to Email, Discord and Webhook, and they show in the app while it is open.
 
 ## Tests
 
@@ -182,7 +202,8 @@ backend/src/  Express API, JSON store, signal watcher, alert engine, delivery (e
 ## Known limitations
 
 - Signals are the EMA 9/21 stand-in described above, not GainzAlgo V2 Alpha.
-- The chart shows one pair (BTC/USDT). Alerts can watch any Binance USDT pair added under **All alerts**.
+- The chart shows one pair (BTC/USDT from Binance; gainzalgo.com's BTC chart uses Coinbase BTC/USD, so prices
+  differ slightly). Alerts can watch any Binance USDT pair added under **All alerts**.
 - Paper trades exist only during a replay session, and closing Replay discards them. When one candle reaches both
   TP and SL, the stop-loss is assumed to fill first.
 - The server is a single process with a JSON file store. That suits this demo; more users would need a database.
