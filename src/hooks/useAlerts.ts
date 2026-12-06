@@ -1,292 +1,229 @@
-import { useEffect, useRef, useState } from 'react';
-import { MAX_ALERTS, MAX_INSTRUMENTS } from '../constants/market';
-import { evaluateAlerts } from '../services/alerts';
-import { describeDelivery, dispatchAlert, fetchEmailStatus, requestEmailConfirmation } from '../services/delivery';
-import { notifyLocal, setupNotifications } from '../services/notifications';
-import { createId, loadAppData, saveAppData } from '../services/storage';
-import { AlertCondition, AppData, Instrument, PriceAlert } from '../types/alerts';
-import { isDuplicateAlert } from '../utils/alertLogic';
-import { formatPrice, formatSymbol } from '../utils/format';
-import { isValidDiscordWebhook, isValidEmail, parsePrice } from '../utils/validate';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
+import { alertBody, alertTitle } from '../../shared/alerts';
+import { alertServer, ApiError, apiConfigured } from '../services/api';
+import { getPushToken, notifyLocal, setupNotifications } from '../services/notifications';
+import type { AlertEvent, AlertInput, AlertPatch, AlertRule, DestinationStatus } from '../types/alerts';
 
-const CONDITION_LABEL: Record<AlertCondition, string> = {
-  crosses_above: 'crossed above',
-  crosses_below: 'crossed below',
-  reaches: 'reached',
-};
+const CACHE_KEY = 'gainzalgo.alerts.v2';
+const POLL_MS = 15_000;
+const MAX_SEEN = 300;
 
-export function useAlerts(prices: Record<string, number>) {
-  const [data, setData] = useState<AppData | null>(null);
+interface Cache {
+  alerts: AlertRule[];
+  events: AlertEvent[];
+  destinations: DestinationStatus | null;
+  seenEventIds: string[];
+}
+
+function messageOf(reason: unknown, fallback: string): string {
+  return reason instanceof ApiError || reason instanceof Error ? reason.message : fallback;
+}
+
+export function useAlerts() {
+  const [alerts, setAlerts] = useState<AlertRule[]>([]);
+  const [events, setEvents] = useState<AlertEvent[]>([]);
+  const [destinations, setDestinations] = useState<DestinationStatus | null>(null);
+  const [serverOnline, setServerOnline] = useState<boolean | null>(apiConfigured ? null : false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const previousRef = useRef<Record<string, number>>({});
-  const dataRef = useRef<AppData | null>(null);
-  const pricesRef = useRef(prices);
-  pricesRef.current = prices;
+  const [ready, setReady] = useState(false);
+  // null until the first server load, which marks existing events as already seen.
+  const seenRef = useRef<Set<string> | null>(null);
 
+  const takeEvents = useCallback((incoming: AlertEvent[]) => {
+    setEvents(incoming);
+    if (!seenRef.current) {
+      seenRef.current = new Set(incoming.map((event) => event.id));
+      return;
+    }
+    const fresh = incoming.filter((event) => !seenRef.current!.has(event.id));
+    if (fresh.length === 0) return;
+    for (const event of fresh) seenRef.current.add(event.id);
+    const newest = fresh[0];
+    setNotice(`${alertTitle(newest)} fired`);
+    // Alerts sent to Phone: when the server's push already reached this phone the system showed it;
+    // otherwise (Expo Go, push not set up) the app shows the notification itself.
+    const forPhone = fresh.filter((event) => event.delivery.phone && event.delivery.phone !== 'sent');
+    for (const event of forPhone.slice(0, 3)) void notifyLocal(alertTitle(event), alertBody(event));
+  }, []);
+
+  const refresh = useCallback(
+    async (full = true) => {
+      if (!apiConfigured) return;
+      try {
+        const [nextAlerts, nextEvents, nextDestinations] = await Promise.all([
+          alertServer.listAlerts(),
+          alertServer.listEvents(),
+          full ? alertServer.destinations() : Promise.resolve(null),
+        ]);
+        setAlerts(nextAlerts);
+        if (nextDestinations) {
+          setDestinations(nextDestinations);
+        }
+        takeEvents(nextEvents);
+        setServerOnline(true);
+      } catch (reason) {
+        setServerOnline(false);
+        if (full) setNotice(messageOf(reason, 'Could not reach the alert server.'));
+      }
+    },
+    [takeEvents],
+  );
+
+  // Cached copy first so the lists render instantly, then the server.
   useEffect(() => {
     let cancelled = false;
-    loadAppData().then((loaded) => {
+    (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(CACHE_KEY);
+        if (raw && !cancelled) {
+          const cache = JSON.parse(raw) as Cache;
+          setAlerts(cache.alerts ?? []);
+          setEvents(cache.events ?? []);
+          setDestinations(cache.destinations ?? null);
+          seenRef.current = new Set(cache.seenEventIds ?? []);
+        }
+      } catch {
+        // A bad cache is ignored; the server copy replaces it.
+      }
       if (cancelled) return;
-      dataRef.current = loaded;
-      setData(loaded);
-    });
+      setReady(true);
+      await refresh();
+      // Ask for notification permission up front: the app's own notifications need it even without push.
+      await setupNotifications();
+      const token = await getPushToken();
+      if (token && !cancelled) {
+        try {
+          const next = await alertServer.setPushToken(token);
+          setDestinations(next);
+        } catch {
+          // Push stays off; foreground polling still surfaces alerts.
+        }
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, []);
-
-  const persist = (next: AppData, message?: string) => {
-    dataRef.current = next;
-    setData(next);
-    if (message) setNotice(message);
-    void saveAppData(next).catch(() => setNotice('Could not save on this device.'));
-  };
+  }, [refresh]);
 
   useEffect(() => {
-    const current = dataRef.current;
-    if (!current) return;
-    for (const alert of current.alerts) {
-      if (previousRef.current[alert.id] != null) continue;
-      const price = pricesRef.current[alert.symbol.toUpperCase()];
-      if (price != null) previousRef.current[alert.id] = price;
-    }
-  }, [data]);
-
-  useEffect(() => {
-    const current = dataRef.current;
-    if (!current) return;
-    const evaluation = evaluateAlerts(current.alerts, prices, previousRef.current);
-    previousRef.current = evaluation.nextPrevious;
-    if (evaluation.triggered.length === 0) return;
-
-    const triggeredIds = new Set(evaluation.triggered.map((tick) => tick.alert.id));
-    const nextAlerts = current.alerts.map((alert) =>
-      triggeredIds.has(alert.id) ? { ...alert, triggeredAt: Date.now() } : alert,
-    );
-    const next = { ...current, alerts: nextAlerts };
-    dataRef.current = next;
-    setData(next);
-    void saveAppData(next);
-
-    for (const tick of evaluation.triggered) {
-      const title = `${formatSymbol(tick.alert.symbol)} alert`;
-      const body = `Price ${CONDITION_LABEL[tick.alert.condition]} ${formatPrice(tick.alert.price)} (now ${formatPrice(tick.price)})`;
-      void (async () => {
-        try {
-          await setupNotifications();
-          await notifyLocal(title, body);
-        } catch {
-          setNotice('Local notification could not be shown.');
-        }
-        const wantsDiscord = Boolean(current.destinations.discordWebhookUrl);
-        const wantsEmail = current.destinations.emailConfirmed;
-        if (!wantsDiscord && !wantsEmail) return;
-        const delivery = await dispatchAlert({
-          deviceId: current.deviceId,
-          title,
-          body,
-          discordWebhookUrl: wantsDiscord ? current.destinations.discordWebhookUrl : undefined,
-        });
-        const summary = describeDelivery(delivery);
-        setData((latest) => {
-          if (!latest) return latest;
-          const alerts = latest.alerts.map((alert) =>
-            alert.id === tick.alert.id ? { ...alert, lastDelivery: summary } : alert,
-          );
-          const updated = { ...latest, alerts };
-          dataRef.current = updated;
-          void saveAppData(updated);
-          return updated;
-        });
-        if (!delivery.ok) setNotice(summary);
-      })();
-    }
-  }, [prices]);
-
-  const addInstrument = (instrument: Instrument) => {
-    if (!data) return;
-    if (data.instruments.some((item) => item.symbol === instrument.symbol)) {
-      setNotice(`${instrument.symbol} is already on this chart.`);
-      return;
-    }
-    if (data.instruments.length >= MAX_INSTRUMENTS) {
-      setNotice(`This chart already has ${MAX_INSTRUMENTS} instruments.`);
-      return;
-    }
-    persist({ ...data, instruments: [...data.instruments, instrument] });
-  };
-
-  const removeInstrument = (symbol: string) => {
-    if (!data) return;
-    if (data.instruments.length === 1) {
-      setNotice('Keep at least one instrument on the chart.');
-      return;
-    }
-    persist({
-      ...data,
-      instruments: data.instruments.filter((item) => item.symbol !== symbol),
-    });
-  };
-
-  const save = () => {
-    if (!data) return;
-    void saveAppData(data)
-      .then(() => setNotice('Saved'))
-      .catch(() => setNotice('Could not save on this device.'));
-  };
-
-  const createAlert = (input: { symbol: string; condition: AlertCondition; priceText: string }) => {
-    if (!data) return false;
-    const price = parsePrice(input.priceText);
-    if (price == null) {
-      setNotice('Enter a price above zero.');
-      return false;
-    }
-    if (isDuplicateAlert(data.alerts, { symbol: input.symbol, condition: input.condition, price })) {
-      setNotice('That alert already exists.');
-      return false;
-    }
-    if (data.alerts.length >= MAX_ALERTS) {
-      setNotice(`You can save up to ${MAX_ALERTS} alerts.`);
-      return false;
-    }
-    const alert: PriceAlert = {
-      id: createId(),
-      symbol: input.symbol,
-      condition: input.condition,
-      price,
-      enabled: true,
-      createdAt: Date.now(),
-      triggeredAt: null,
-      lastDelivery: null,
+    if (!ready) return;
+    const cache: Cache = {
+      alerts,
+      events,
+      destinations,
+      seenEventIds: [...(seenRef.current ?? [])].slice(-MAX_SEEN),
     };
-    const currentPrice = pricesRef.current[input.symbol.toUpperCase()];
-    if (currentPrice != null) previousRef.current[alert.id] = currentPrice;
-    persist({ ...data, alerts: [alert, ...data.alerts] }, 'Alert created');
-    return true;
-  };
+    void AsyncStorage.setItem(CACHE_KEY, JSON.stringify(cache)).catch(() => undefined);
+  }, [alerts, events, destinations, ready]);
 
-  const updateAlert = (id: string, input: { condition: AlertCondition; priceText: string; enabled: boolean }) => {
-    if (!data) return false;
-    const existing = data.alerts.find((alert) => alert.id === id);
-    if (!existing) return false;
-    const price = parsePrice(input.priceText);
-    if (price == null) {
-      setNotice('Enter a price above zero.');
-      return false;
-    }
-    if (isDuplicateAlert(data.alerts, { id, symbol: existing.symbol, condition: input.condition, price })) {
-      setNotice('That alert already exists.');
-      return false;
-    }
-    const currentPrice = pricesRef.current[existing.symbol.toUpperCase()];
-    if (currentPrice != null) previousRef.current[id] = currentPrice;
-    persist({
-      ...data,
-      alerts: data.alerts.map((alert) =>
-        alert.id === id ? { ...alert, condition: input.condition, price, enabled: input.enabled, lastDelivery: null } : alert,
-      ),
+  // Alerts fire on the server; while the app is open, poll so the list and banners stay current.
+  useEffect(() => {
+    if (!apiConfigured) return undefined;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const start = () => {
+      timer ??= setInterval(() => void refresh(false), POLL_MS);
+    };
+    const stop = () => {
+      if (timer) clearInterval(timer);
+      timer = undefined;
+    };
+    if (AppState.currentState === 'active') start();
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        void refresh(false);
+        start();
+      } else stop();
     });
-    return true;
-  };
+    return () => {
+      stop();
+      subscription.remove();
+    };
+  }, [refresh]);
 
-  const toggleAlert = (id: string) => {
-    if (!data) return;
-    persist({
-      ...data,
-      alerts: data.alerts.map((alert) => (alert.id === id ? { ...alert, enabled: !alert.enabled } : alert)),
-    });
-  };
-
-  const deleteAlert = (id: string) => {
-    if (!data) return;
-    delete previousRef.current[id];
-    persist({ ...data, alerts: data.alerts.filter((alert) => alert.id !== id) });
-  };
-
-  const sendConfirmation = async (email: string) => {
-    if (!data) return;
-    if (!isValidEmail(email)) {
-      setNotice('Enter a valid email address.');
-      return;
-    }
+  async function run<T>(task: () => Promise<T>, fallback: string, success?: string): Promise<T | null> {
     setBusy(true);
     try {
-      await requestEmailConfirmation(data.deviceId, email);
-      setNotice('Confirmation link sent. Open it, then refresh status.');
-    } catch (reason: unknown) {
-      setNotice(reason instanceof Error ? reason.message : 'Confirmation email was not sent.');
+      const value = await task();
+      if (success) setNotice(success);
+      setServerOnline(true);
+      return value;
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 0) setServerOnline(false);
+      setNotice(messageOf(reason, fallback));
+      return null;
     } finally {
       setBusy(false);
     }
+  }
+
+  const createAlert = async (input: AlertInput) => {
+    const created = await run(() => alertServer.createAlert(input), 'The alert was not created.', 'Alert created');
+    if (created) setAlerts((current) => [...current, created]);
+    return Boolean(created);
   };
 
-  const refreshEmailStatus = async () => {
-    if (!data) return;
-    setBusy(true);
-    try {
-      const status = await fetchEmailStatus(data.deviceId);
-      persist({
-        ...data,
-        destinations: {
-          ...data.destinations,
-          email: status.email ?? data.destinations.email,
-          emailConfirmed: status.confirmed,
-        },
-      }, status.confirmed ? 'Email confirmed' : 'Email is not confirmed yet.');
-    } catch (reason: unknown) {
-      setNotice(reason instanceof Error ? reason.message : 'Could not check email status.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const saveWebhook = async (url: string) => {
-    if (!data) return;
-    const webhook = url.trim();
-    if (!isValidDiscordWebhook(webhook)) {
-      setNotice('Enter a Discord webhook URL from discord.com/api/webhooks.');
-      return;
-    }
-    setBusy(true);
-    const delivery = await dispatchAlert({
-      deviceId: data.deviceId,
-      title: 'GainzAlgo destination test',
-      body: 'Discord webhook saved and delivered a test message.',
-      discordWebhookUrl: webhook,
-    });
-    setBusy(false);
-    if (delivery.discord !== 'sent') {
-      setNotice(delivery.error || 'Discord did not accept the webhook.');
-      return;
-    }
-    persist(
-      { ...data, destinations: { ...data.destinations, discordWebhookUrl: webhook } },
-      'Discord webhook saved',
+  /** Saves several edited rows ("Save" on All alerts). Stops at the first failure. */
+  const saveAlerts = async (patches: Record<string, AlertPatch>) => {
+    const ids = Object.keys(patches);
+    if (ids.length === 0) return true;
+    const saved = await run(
+      async () => {
+        const updated: AlertRule[] = [];
+        for (const id of ids) updated.push(await alertServer.updateAlert(id, patches[id]));
+        return updated;
+      },
+      'Changes were not saved.',
+      'Changes saved',
     );
+    if (saved) {
+      const byId = new Map(saved.map((alert) => [alert.id, alert]));
+      setAlerts((current) => current.map((alert) => byId.get(alert.id) ?? alert));
+    }
+    return Boolean(saved);
   };
 
-  const clearWebhook = () => {
-    if (!data) return;
-    persist({ ...data, destinations: { ...data.destinations, discordWebhookUrl: '' } }, 'Discord webhook removed');
+  const deleteAlert = async (id: string) => {
+    const done = await run(async () => {
+      await alertServer.deleteAlert(id);
+      return true;
+    }, 'The alert was not deleted.');
+    if (done) setAlerts((current) => current.filter((alert) => alert.id !== id));
+  };
+
+  const updateDestinations = async (task: () => Promise<DestinationStatus>, fallback: string, success: string) => {
+    const next = await run(task, fallback, success);
+    if (next) {
+      setDestinations(next);
+    }
+    return Boolean(next);
   };
 
   return {
-    data,
+    configured: apiConfigured,
+    alerts,
+    events,
+    destinations,
+    serverOnline,
     notice,
-    clearNotice: () => setNotice(null),
     busy,
-    addInstrument,
-    removeInstrument,
-    save,
+    clearNotice: () => setNotice(null),
+    refresh: () => refresh(true),
     createAlert,
-    updateAlert,
-    toggleAlert,
+    saveAlerts,
     deleteAlert,
-    sendConfirmation,
-    refreshEmailStatus,
-    saveWebhook,
-    clearWebhook,
+    sendEmailConfirmation: (email: string) =>
+      run(() => alertServer.sendEmailConfirmation(email), 'The confirmation email was not sent.', 'Confirmation link sent. Open it, then tap Refresh.'),
+    removeEmail: () => updateDestinations(alertServer.removeEmail, 'Email was not removed.', 'Email removed'),
+    saveDiscord: (url: string) =>
+      updateDestinations(() => alertServer.saveDiscord(url.trim()), 'Discord was not added.', 'Discord added; a test message was sent.'),
+    removeDiscord: () => updateDestinations(alertServer.removeDiscord, 'Discord was not removed.', 'Discord removed'),
+    saveWebhook: (url: string) =>
+      updateDestinations(() => alertServer.saveWebhook(url.trim()), 'Webhook was not added.', 'Webhook added; a test request was sent.'),
+    removeWebhook: () => updateDestinations(alertServer.removeWebhook, 'Webhook was not removed.', 'Webhook removed'),
   };
 }
+
+export type AlertsController = ReturnType<typeof useAlerts>;

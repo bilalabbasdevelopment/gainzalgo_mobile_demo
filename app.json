@@ -7,21 +7,15 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
-    "backgroundColor": "#07080a",
+    "backgroundColor": "#050508",
     "ios": {
-      "supportsTablet": true,
-      "bundleIdentifier": "com.gainzalgo.mobile",
-      "infoPlist": {
-        "NSAppTransportSecurity": {
-          "NSAllowsLocalNetworking": true
-        }
-      }
+      "supportsTablet": false,
+      "bundleIdentifier": "com.gainzalgo.mobile"
     },
     "android": {
       "package": "com.gainzalgo.mobile",
-      "usesCleartextTraffic": true,
       "adaptiveIcon": {
-        "backgroundColor": "#07080a",
+        "backgroundColor": "#0a0a0f",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -35,11 +29,33 @@
       "expo-router",
       "expo-status-bar",
       [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 220,
+          "resizeMode": "contain",
+          "backgroundColor": "#050508"
+        }
+      ],
+      [
         "expo-notifications",
         {
-          "color": "#22c55e"
+          "color": "#53f445"
         }
-      ]
-    ]
+      ],
+      "expo-font",
+      "expo-secure-store"
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "6ed19bd3-5b0d-4538-9568-f9d84c0a5b92"
+      }
+    },
+    "owner": "bilal.abbas.development"
   }
 }

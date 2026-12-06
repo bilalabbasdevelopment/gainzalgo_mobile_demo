@@ -1,139 +1,220 @@
-import { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Scissors } from 'lucide-react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { AlertsPanel } from '../components/AlertsPanel';
-import { ChartHeader } from '../components/ChartHeader';
-import { ReplayControls } from '../components/ReplayControls';
-import { TradingChart } from '../components/TradingChart';
-import { CHART_SYMBOL } from '../constants/market';
-import { theme } from '../constants/theme';
+import { timeframeLabel } from '../../shared/alerts';
+import { computeSignals } from '../../shared/signals';
+import { AlertsSheet } from '../components/alerts/AlertsSheet';
+import { ChartOptionsSheet } from '../components/ChartOptionsSheet';
+import { ChartAttribution } from '../components/GainzAlgoLogo';
+import { Legend } from '../components/Legend';
+import { ReplayBar } from '../components/replay/ReplayBar';
+import { TradeResultCard } from '../components/replay/TradeResultCard';
+import { TradingSheet } from '../components/replay/TradingSheet';
+import { TopBar } from '../components/TopBar';
+import { ChartPriceLine, TradingChart } from '../components/TradingChart';
+import { AppText, Button, Notice } from '../components/ui';
+import { CHART_LABEL, CHART_SYMBOL, SIGNALS_LABEL } from '../constants/market';
+import { radius, theme } from '../constants/theme';
 import { useAlerts } from '../hooks/useAlerts';
 import { useMarketData } from '../hooks/useMarketData';
 import { useReplay } from '../hooks/useReplay';
-import { useSymbolPrices } from '../hooks/useSymbolPrices';
+import { AlertTab } from '../types/alerts';
 import { Timeframe } from '../types/market';
+import { formatPrice } from '../utils/format';
 
 export default function ChartScreen() {
-  const { width } = useWindowDimensions();
-  const compact = width < 390;
-  const [timeframe, setTimeframe] = useState<Timeframe>('1m');
-  const [live, setLive] = useState(true);
-  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [timeframe, setTimeframe] = useState<Timeframe>('1h');
   const [hoverTime, setHoverTime] = useState<number | null>(null);
-  const [watchSymbols, setWatchSymbols] = useState<string[]>([CHART_SYMBOL]);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [alertsTab, setAlertsTab] = useState<AlertTab | null>(null);
+  const [tradingOpen, setTradingOpen] = useState(false);
+  const [barHidden, setBarHidden] = useState(false);
+  // Live updates pause while picking a replay start and during replay, so candles do not shift underneath.
+  const [live, setLive] = useState(true);
   const market = useMarketData(timeframe, live);
-  const replay = useReplay(market.candles);
-  const prices = useSymbolPrices(watchSymbols);
-  const alerts = useAlerts(prices);
+  const r = useReplay(market.candles, timeframe);
+  const alerts = useAlerts();
 
   useEffect(() => {
-    const next = alerts.data?.instruments.map((instrument) => instrument.symbol);
-    if (!next || next.length === 0) return;
-    setWatchSymbols((current) => {
-      const same = current.length === next.length && current.every((symbol, index) => symbol === next[index]);
-      return same ? current : next;
-    });
-  }, [alerts.data]);
+    setLive(r.phase === 'idle');
+    if (r.phase === 'idle') setBarHidden(false);
+  }, [r.phase]);
 
+  // Development only: open a given screen from a link (exp://…/--/?demo=options) so screenshots can be taken
+  // without tapping. Release builds ignore the parameter.
+  const [demo, setDemo] = useState<string | null>(null);
+  const demoDone = useRef<string | null>(null);
   useEffect(() => {
-    setLive(!replay.active);
-  }, [replay.active]);
+    if (!__DEV__) return;
+    const read = (url?: string | null) => setDemo(url?.match(/[?&]demo=([\w-]+)/)?.[1] ?? null);
+    void Linking.getInitialURL().then(read);
+    const sub = Linking.addEventListener('url', ({ url }) => read(url));
+    return () => sub.remove();
+  }, []);
+  useEffect(() => {
+    if (!__DEV__ || !demo || demoDone.current === demo || market.candles.length < 100) return;
+    demoDone.current = demo;
+    const from = market.candles[market.candles.length - 80].time;
+    if (demo === 'options') setOptionsOpen(true);
+    if (demo === 'alerts') setAlertsTab('chart');
+    if (demo === 'alerts-all') setAlertsTab('all');
+    if (demo === 'destinations') setAlertsTab('destinations');
+    if (demo === 'pick') r.beginSelecting();
+    if (demo === 'replay' || demo === 'trading' || demo === 'interval-menu') r.startAt(from);
+    if (demo === 'trading') setTradingOpen(true);
+    if (demo === 'intrabar') {
+      r.startAt(from);
+      r.setUpdateInterval('1m');
+      r.toggle();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demo, market.candles.length]);
 
-  const displayed = replay.active ? replay.visible : market.candles;
+  const displayed = r.active ? r.visible : market.candles;
   const hover = hoverTime == null ? null : displayed.find((candle) => candle.time === hoverTime) ?? null;
   const last = displayed[displayed.length - 1] ?? null;
-  const headerPrice = replay.active ? last?.close ?? null : market.price ?? last?.close ?? null;
+
+  // Signals print on closed candles only, so the live (still forming) candle is left out.
+  const markers = useMemo(() => computeSignals(r.active ? displayed : displayed.slice(0, -1)), [displayed, r.active]);
+
+  const lines: ChartPriceLine[] = useMemo(() => {
+    const position = r.position;
+    if (!position) return [];
+    const buy = position.side === 'buy';
+    const next: ChartPriceLine[] = [
+      { price: position.entryPrice, title: buy ? 'Buy' : 'Sell', color: buy ? theme.candleUp : theme.candleDown },
+    ];
+    if (position.takeProfit != null) next.push({ price: position.takeProfit, title: 'TP', color: theme.candleUp, dashed: true });
+    if (position.stopLoss != null) next.push({ price: position.stopLoss, title: 'SL', color: theme.candleDown, dashed: true });
+    return next;
+  }, [r.position]);
+
+  const latestSignal = markers[markers.length - 1];
+  const chartSummary = [
+    `${CHART_LABEL} ${timeframeLabel(timeframe)} candlestick chart${r.active ? ' in replay' : ''}`,
+    last ? `last close ${formatPrice(last.close)}` : 'loading',
+    latestSignal ? `latest signal ${latestSignal.side.toUpperCase()} at ${formatPrice(latestSignal.price)}` : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
 
   const changeTimeframe = (next: Timeframe) => {
-    replay.exit();
-    setLive(true);
+    r.exit();
     setHoverTime(null);
     setTimeframe(next);
   };
 
+  const legendStatus = r.active || r.phase === 'selecting' ? 'Replay' : market.connected ? null : 'Reconnecting…';
+
   return (
-    <SafeAreaView style={styles.screen}>
-      <ChartHeader
-        price={headerPrice}
-        changePercent={market.changePercent}
-        candle={hover ?? last}
-        timeframe={timeframe}
-        onTimeframe={changeTimeframe}
-        connected={market.connected}
-        live={live}
-        replaySelecting={replay.phase === 'selecting'}
-        replayActive={replay.active}
-        alertsOpen={alertsOpen}
-        onReplay={() => {
-          if (replay.active) replay.exit();
-          else if (replay.phase === 'selecting') replay.cancelSelecting();
-          else replay.beginSelecting();
-        }}
-        onAlerts={() => setAlertsOpen((open) => !open)}
+    <SafeAreaView style={styles.screen} edges={['top', 'left', 'right']}>
+      <TopBar
+        signalsLabel={SIGNALS_LABEL}
+        optionsOpen={optionsOpen}
+        onSignals={() => setAlertsTab('chart')}
+        onOptions={() => setOptionsOpen(true)}
       />
+      <Legend timeframe={timeframe} candle={hover ?? last} status={legendStatus} />
       {market.error ? (
         <View style={styles.errorBar}>
-          <Text style={styles.errorText}>{market.error}</Text>
-          <Pressable onPress={market.reload}>
-            <Text style={styles.retry}>Retry</Text>
-          </Pressable>
+          <AppText style={styles.errorText}>{market.error}</AppText>
+          <Button label="Retry" variant="ghost" compact onPress={market.reload} />
         </View>
       ) : null}
+
       <View style={styles.chart}>
         <TradingChart
           candles={displayed}
-          resetKey={replay.active ? 'replay' : `live-${timeframe}`}
+          summary={chartSummary}
+          resetKey={r.active ? 'replay' : `live-${timeframe}`}
           loading={market.loading && displayed.length === 0}
+          markers={markers}
+          lines={lines}
           onCrosshair={setHoverTime}
           onCandleClick={(time) => {
-            if (replay.phase === 'selecting') replay.startAt(time);
+            if (r.phase === 'selecting') r.startAt(time);
           }}
         />
-        {replay.phase === 'selecting' ? (
-          <View style={[styles.hint, compact && styles.hintCompact]}>
-            <Text style={[styles.hintText, compact && styles.hintTextCompact]}>
-              Tap a candle to start replay from there
-            </Text>
-            <Pressable onPress={replay.cancelSelecting} hitSlop={8} style={styles.hintCancelButton}>
-              <Text style={styles.hintCancel}>Cancel</Text>
-            </Pressable>
+
+        {displayed.length > 0 ? <ChartAttribution /> : null}
+
+        {r.phase === 'selecting' ? (
+          <View style={styles.hintWrap} pointerEvents="box-none">
+            <View style={styles.hint}>
+              <Scissors size={10} color={theme.accent} strokeWidth={2} />
+              <AppText style={styles.hintText}>Tap a candle to start replay from there</AppText>
+              <Pressable onPress={r.cancelSelecting} hitSlop={12} accessibilityRole="button">
+                <AppText style={styles.hintCancel}>Cancel</AppText>
+              </Pressable>
+            </View>
           </View>
         ) : null}
-        {replay.active ? (
-          <ReplayControls
-            playing={replay.phase === 'playing'}
-            speed={replay.speed}
-            cursor={replay.cursor}
-            total={replay.total}
-            onJumpStart={replay.jumpToStart}
-            onToggle={replay.toggle}
-            onStepBack={() => replay.step(-1)}
-            onStepForward={() => replay.step(1)}
-            onSpeed={replay.cycleSpeed}
-            onExit={replay.exit}
-          />
+
+        {alerts.notice && alertsTab == null ? (
+          <View style={styles.toast}>
+            <Notice text={alerts.notice} onDismiss={alerts.clearNotice} />
+          </View>
         ) : null}
-        {alertsOpen && alerts.data ? (
-          <AlertsPanel
-            data={alerts.data}
-            notice={alerts.notice}
-            busy={alerts.busy}
-            onClose={() => setAlertsOpen(false)}
-            onAddInstrument={alerts.addInstrument}
-            onRemoveInstrument={alerts.removeInstrument}
-            onSave={alerts.save}
-            onCreateAlert={alerts.createAlert}
-            onUpdateAlert={alerts.updateAlert}
-            onToggleAlert={alerts.toggleAlert}
-            onDeleteAlert={alerts.deleteAlert}
-            onSendConfirmation={(email) => void alerts.sendConfirmation(email)}
-            onRefreshStatus={() => void alerts.refreshEmailStatus()}
-            onSaveWebhook={(url) => void alerts.saveWebhook(url)}
-            onClearWebhook={alerts.clearWebhook}
-            onClearNotice={alerts.clearNotice}
-          />
-        ) : null}
+
+        {r.result ? <TradeResultCard result={r.result} onDone={r.dismissResult} /> : null}
       </View>
+
+      {r.active ? (
+        <ReplayBar
+          playing={r.phase === 'playing'}
+          speed={r.speed}
+          updateInterval={r.updateInterval}
+          intervalOptions={r.intervalOptions}
+          onUpdateInterval={r.setUpdateInterval}
+          cursor={r.cursor}
+          total={r.total}
+          atEnd={r.atEnd}
+          currentClose={r.current?.close ?? null}
+          position={r.position}
+          hidden={barHidden}
+          menuInitiallyOpen={__DEV__ && demo === 'interval-menu'}
+          onReselect={r.beginSelecting}
+          onToggle={r.toggle}
+          onStepBack={r.stepBack}
+          onStepForward={r.stepForward}
+          onJumpToEnd={r.jumpToEnd}
+          onSpeed={r.cycleSpeed}
+          onHide={setBarHidden}
+          onClosePosition={r.closeTrade}
+          onExit={r.exit}
+        />
+      ) : (
+        <SafeAreaView edges={['bottom']} style={styles.bottomInset} />
+      )}
+
+      <ChartOptionsSheet
+        visible={optionsOpen}
+        timeframe={timeframe}
+        replayActive={r.active}
+        onClose={() => setOptionsOpen(false)}
+        onTimeframe={changeTimeframe}
+        onAddAlert={() => setAlertsTab('chart')}
+        onReplay={r.beginSelecting}
+        onTrading={() => setTradingOpen(true)}
+        onExitReplay={r.exit}
+      />
+      <AlertsSheet
+        visible={alertsTab != null}
+        initialTab={alertsTab ?? 'chart'}
+        symbol={CHART_SYMBOL}
+        signalsLabel={SIGNALS_LABEL}
+        timeframe={timeframe}
+        alerts={alerts}
+        onClose={() => setAlertsTab(null)}
+      />
+      <TradingSheet
+        visible={tradingOpen}
+        price={r.current?.close ?? null}
+        hasPosition={Boolean(r.position)}
+        onClose={() => setTradingOpen(false)}
+        onConfirm={(order) => r.placeOrder(order)}
+      />
     </SafeAreaView>
   );
 }
@@ -141,47 +222,33 @@ export default function ChartScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: theme.bg },
   chart: { flex: 1 },
+  bottomInset: { backgroundColor: theme.bg },
   errorBar: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
     marginHorizontal: 12,
-    marginBottom: 6,
-    padding: 8,
-    borderRadius: 8,
-    backgroundColor: '#2a1216',
+    marginBottom: 8,
+    paddingLeft: 12,
+    borderRadius: radius.small,
+    backgroundColor: theme.dangerSoft,
   },
-  errorText: { color: theme.text, flex: 1, marginRight: 8, fontSize: 12 },
-  retry: { color: theme.green, fontWeight: '800' },
+  errorText: { flex: 1, fontSize: 12 },
+  hintWrap: { position: 'absolute', top: 0, left: 0, right: 0, alignItems: 'center' },
+  // The site's "Click a candle to start replay from there · Esc to cancel" pill.
   hint: {
-    position: 'absolute',
-    top: 10,
-    left: 12,
-    right: 12,
+    width: 200,
+    marginTop: 4,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    flexWrap: 'wrap',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 14,
-    backgroundColor: 'rgba(18, 20, 23, 0.94)',
-    borderWidth: 1,
-    borderColor: theme.border,
-  },
-  hintCompact: {
     gap: 8,
-    paddingHorizontal: 10,
     paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 16,
+    backgroundColor: theme.floating,
+    borderWidth: 1,
+    borderColor: 'rgba(83, 244, 69, 0.5)',
   },
-  hintText: { color: theme.text, fontSize: 12, textAlign: 'center', flexShrink: 1 },
-  hintTextCompact: { fontSize: 11 },
-  hintCancelButton: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: theme.panelRaised,
-  },
-  hintCancel: { color: theme.green, fontSize: 12, fontWeight: '700' },
+  hintText: { flex: 1, fontSize: 13, color: theme.text, lineHeight: 16 },
+  hintCancel: { fontSize: 13, color: theme.faint, textDecorationLine: 'underline' },
+  toast: { position: 'absolute', top: 8, left: 12, right: 12 },
 });

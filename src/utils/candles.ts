@@ -12,6 +12,14 @@ export function applyKline(candles: Candle[], next: Candle): Candle[] {
   return candles;
 }
 
+/** Merge a fresh REST page into what is on screen (fills gaps after a reconnect). Fresh rows win. */
+export function mergeCandles(current: Candle[], fresh: Candle[]): Candle[] {
+  if (current.length === 0) return fresh;
+  const byTime = new Map(current.map((candle) => [candle.time, candle]));
+  for (const candle of fresh) byTime.set(candle.time, candle);
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
 export function findCandleIndex(candles: Candle[], time: number): number {
   return candles.findIndex((candle) => candle.time === time);
 }

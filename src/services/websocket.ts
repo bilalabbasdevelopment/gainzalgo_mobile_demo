@@ -1,36 +1,46 @@
+import { BINANCE_STREAM } from '../constants/market';
 import { Candle, Timeframe } from '../types/market';
 
-interface SocketHandlers {
-  onOpen?: () => void;
-  onClose?: () => void;
-  onKline: (candle: Candle) => void;
+export interface Ticker {
+  price: number;
+  /** 24h change in percent, from the rolling 24h open. */
+  changePercent: number;
 }
 
-function connect(url: string, onMessage: (data: unknown) => void, onStatus?: (open: boolean) => void) {
+interface ChartStreamHandlers {
+  /** `reconnected` is true when this is not the first open; candles may have been missed. */
+  onOpen?: (reconnected: boolean) => void;
+  onClose?: () => void;
+  onKline: (candle: Candle) => void;
+  onTicker?: (ticker: Ticker) => void;
+}
+
+function connect(url: string, onMessage: (data: unknown) => void, onStatus: (open: boolean, opens: number) => void) {
   let closed = false;
   let retry = 0;
+  let opens = 0;
   let socket: WebSocket | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const open = () => {
-    socket = new WebSocket(url);
-    socket.onopen = () => {
+    const current = new WebSocket(url);
+    socket = current;
+    current.onopen = () => {
       retry = 0;
-      onStatus?.(true);
+      opens += 1;
+      onStatus(true, opens);
     };
-    socket.onmessage = (event) => {
+    current.onmessage = (event) => {
       try {
         onMessage(JSON.parse(String(event.data)));
       } catch {
         // Ignore malformed frames.
       }
     };
-    socket.onerror = () => {
-      socket?.close();
-    };
-    socket.onclose = () => {
-      onStatus?.(false);
-      if (closed) return;
+    current.onerror = () => current.close();
+    current.onclose = () => {
+      if (closed || socket !== current) return;
+      onStatus(false, opens);
       const delay = Math.min(15_000, 1000 * 2 ** retry);
       retry += 1;
       timer = setTimeout(open, delay);
@@ -46,7 +56,7 @@ function connect(url: string, onMessage: (data: unknown) => void, onStatus?: (op
   };
 }
 
-function asCandle(payload: unknown): Candle | null {
+export function parseKline(payload: unknown): Candle | null {
   if (!payload || typeof payload !== 'object') return null;
   const kline = (payload as { k?: Record<string, unknown> }).k;
   if (!kline) return null;
@@ -62,55 +72,35 @@ function asCandle(payload: unknown): Candle | null {
   return candle;
 }
 
-export function connectKline(symbol: string, interval: Timeframe, handlers: SocketHandlers) {
-  const stream = `${symbol.toLowerCase()}@kline_${interval}`;
+export function parseMiniTicker(payload: unknown): Ticker | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const row = payload as { e?: string; c?: string; o?: string };
+  if (row.e !== '24hrMiniTicker') return null;
+  const price = Number(row.c);
+  const open = Number(row.o);
+  if (!Number.isFinite(price) || !Number.isFinite(open) || open <= 0) return null;
+  return { price, changePercent: ((price - open) / open) * 100 };
+}
+
+/** One connection for the chart: live candles plus the rolling 24h change. */
+export function connectChartStream(symbol: string, interval: Timeframe, handlers: ChartStreamHandlers) {
+  const lower = symbol.toLowerCase();
+  const streams = `${lower}@kline_${interval}/${lower}@miniTicker`;
   return connect(
-    `wss://stream.binance.com:9443/ws/${stream}`,
-    (data) => {
-      const candle = asCandle(data);
-      if (candle) handlers.onKline(candle);
+    `${BINANCE_STREAM}/stream?streams=${streams}`,
+    (message) => {
+      const data = (message as { data?: unknown }).data;
+      const candle = parseKline(data);
+      if (candle) {
+        handlers.onKline(candle);
+        return;
+      }
+      const ticker = parseMiniTicker(data);
+      if (ticker) handlers.onTicker?.(ticker);
     },
-    (open) => {
-      if (open) handlers.onOpen?.();
+    (open, opens) => {
+      if (open) handlers.onOpen?.(opens > 1);
       else handlers.onClose?.();
     },
   );
-}
-
-export function connectMiniTickers(
-  symbols: string[],
-  onPrice: (symbol: string, price: number) => void,
-  onStatus?: (open: boolean) => void,
-) {
-  const unique = Array.from(new Set(symbols.map((symbol) => symbol.toUpperCase()))).filter(Boolean);
-  if (unique.length === 0) return () => undefined;
-
-  const streams = unique.map((symbol) => `${symbol.toLowerCase()}@miniTicker`).join('/');
-  let pending: Record<string, number> = {};
-  let flushTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const flush = () => {
-    flushTimer = undefined;
-    const batch = pending;
-    pending = {};
-    for (const [symbol, price] of Object.entries(batch)) onPrice(symbol, price);
-  };
-
-  const stop = connect(
-    `wss://stream.binance.com:9443/stream?streams=${streams}`,
-    (data) => {
-      const row = (data as { data?: { s?: string; c?: string } }).data;
-      if (!row?.s || row.c == null) return;
-      const price = Number(row.c);
-      if (!Number.isFinite(price)) return;
-      pending[row.s.toUpperCase()] = price;
-      if (!flushTimer) flushTimer = setTimeout(flush, 300);
-    },
-    onStatus,
-  );
-
-  return () => {
-    if (flushTimer) clearTimeout(flushTimer);
-    stop();
-  };
 }

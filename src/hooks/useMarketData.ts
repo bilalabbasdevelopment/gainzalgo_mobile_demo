@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { CHART_SYMBOL } from '../constants/market';
 import { fetch24hChange, fetchKlines } from '../services/marketData';
-import { connectKline } from '../services/websocket';
+import { connectChartStream } from '../services/websocket';
 import { Candle, Timeframe } from '../types/market';
-import { applyKline } from '../utils/candles';
+import { applyKline, mergeCandles } from '../utils/candles';
 
 export function useMarketData(timeframe: Timeframe, live: boolean) {
   const [candles, setCandles] = useState<Candle[]>([]);
@@ -16,76 +16,81 @@ export function useMarketData(timeframe: Timeframe, live: boolean) {
   const liveRef = useRef(live);
   const wasLiveRef = useRef(live);
   const pendingRef = useRef<Candle | null>(null);
+  // Bumped on every timeframe change so late responses for the old one are dropped.
+  const generationRef = useRef(0);
   liveRef.current = live;
 
+  const backfill = (generation: number) => {
+    fetchKlines(CHART_SYMBOL, timeframe)
+      .then((rows) => {
+        if (generation !== generationRef.current) return;
+        setCandles((current) => mergeCandles(current, rows));
+        setError(null);
+      })
+      .catch(() => {
+        // Keep what is on screen; the live stream keeps updating it.
+      });
+  };
+
   useEffect(() => {
-    let cancelled = false;
+    const generation = ++generationRef.current;
+    setCandles([]);
     setLoading(true);
     setError(null);
 
     fetchKlines(CHART_SYMBOL, timeframe)
       .then((rows) => {
-        if (cancelled) return;
-        setCandles(rows);
-        const last = rows[rows.length - 1];
-        if (last) setPrice(last.close);
+        if (generation !== generationRef.current) return;
+        setCandles((current) => mergeCandles(rows, current));
         setLoading(false);
       })
       .catch((reason: unknown) => {
-        if (cancelled) return;
+        if (generation !== generationRef.current) return;
         setError(reason instanceof Error ? reason.message : 'Unable to load candles');
         setLoading(false);
       });
 
     fetch24hChange(CHART_SYMBOL)
       .then((ticker) => {
-        if (cancelled) return;
-        setPrice(ticker.price);
-        setChangePercent(ticker.changePercent);
+        if (generation !== generationRef.current) return;
+        setPrice((current) => current ?? ticker.price);
+        setChangePercent((current) => current ?? ticker.changePercent);
       })
-      .catch(() => {
-        if (!cancelled) setChangePercent(null);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+      .catch(() => undefined);
   }, [timeframe, reloadToken]);
 
+  // Coming back from Replay: pull anything that closed while live updates were paused.
   useEffect(() => {
-    if (live && !wasLiveRef.current) {
-      fetchKlines(CHART_SYMBOL, timeframe)
-        .then((rows) => {
-          setCandles(rows);
-          const last = rows[rows.length - 1];
-          if (last) setPrice(last.close);
-          setError(null);
-        })
-        .catch(() => {
-          // Keep the last good candles on screen if the refresh fails.
-        });
-    }
+    if (live && !wasLiveRef.current) backfill(generationRef.current);
     wasLiveRef.current = live;
-  }, [live, timeframe]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live]);
 
   useEffect(() => {
     if (!live) {
       setConnected(false);
       return;
     }
-
+    const generation = generationRef.current;
     let flushTimer: ReturnType<typeof setTimeout> | undefined;
     const flush = () => {
       flushTimer = undefined;
       const next = pendingRef.current;
-      if (!next || !liveRef.current) return;
-      setPrice(next.close);
+      pendingRef.current = null;
+      if (!next || !liveRef.current || generation !== generationRef.current) return;
       setCandles((current) => applyKline(current, next));
     };
 
-    const stop = connectKline(CHART_SYMBOL, timeframe, {
-      onOpen: () => setConnected(true),
+    const stop = connectChartStream(CHART_SYMBOL, timeframe, {
+      onOpen: (reconnected) => {
+        setConnected(true);
+        if (reconnected) backfill(generation);
+      },
       onClose: () => setConnected(false),
+      onTicker: (ticker) => {
+        setPrice(ticker.price);
+        setChangePercent(ticker.changePercent);
+      },
       onKline: (candle) => {
         if (!liveRef.current) return;
         pendingRef.current = candle;
@@ -95,8 +100,10 @@ export function useMarketData(timeframe: Timeframe, live: boolean) {
 
     return () => {
       if (flushTimer) clearTimeout(flushTimer);
+      pendingRef.current = null;
       stop();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, timeframe]);
 
   return {

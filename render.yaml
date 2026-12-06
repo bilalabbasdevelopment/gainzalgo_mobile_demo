@@ -1,0 +1,32 @@
+# One-click deploy of the alert server on Render's free plan (https://render.com).
+# Set PUBLIC_BASE_URL to the service URL Render gives you, the SMTP_* values (SMTP_PASS is secret) and the
+# UPSTASH_REDIS_* values (the free plan wipes the disk on restart, so the data lives in Upstash Redis).
+# The free plan also sleeps after 15 minutes without requests: have a free monitor (cron-job.org or
+# UptimeRobot) open https://<service>.onrender.com/api/health every 10 minutes to keep alerts running.
+services:
+  - type: web
+    name: gainzalgo-alert-server
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_SECURE
+        value: "false"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false

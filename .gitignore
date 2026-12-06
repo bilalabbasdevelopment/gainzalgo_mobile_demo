@@ -42,3 +42,6 @@ backend/node_modules/
 # generated native folders
 /ios
 /android
+
+# alert server data (device tokens, webhook URLs)
+backend/data/

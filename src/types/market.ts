@@ -1,6 +1,6 @@
-import { TIMEFRAMES } from '../constants/market';
+import type { AlertTimeframe } from '../../shared/alerts';
 
-export type Timeframe = (typeof TIMEFRAMES)[number];
+export type Timeframe = AlertTimeframe;
 
 export interface Candle {
   time: number;
