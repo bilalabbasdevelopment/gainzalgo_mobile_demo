@@ -10,7 +10,10 @@
     "backgroundColor": "#050508",
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.gainzalgo.mobile"
+      "bundleIdentifier": "com.gainzalgo.mobile",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "package": "com.gainzalgo.mobile",
